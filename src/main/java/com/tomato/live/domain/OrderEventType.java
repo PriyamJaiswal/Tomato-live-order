@@ -1,0 +1,13 @@
+package com.tomato.live.domain;
+
+public enum OrderEventType {
+    ORDER_CREATED,
+    STATUS_CHANGED,
+    PAYMENT_SUCCEEDED,
+    PAYMENT_FAILED,
+    PAYMENT_AFTER_CANCEL,
+    OFFER_CREATED,
+    OFFER_ACCEPTED,
+    OFFER_EXPIRED,
+    OFFER_CANCELLED
+}

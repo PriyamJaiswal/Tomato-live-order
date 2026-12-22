@@ -1,3 +1,93 @@
 spring:
   application:
-    name: live
+    name: TomatoLive
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/tomato}
+    username: ${SPRING_DATASOURCE_USERNAME:tomato}
+    password: ${SPRING_DATASOURCE_PASSWORD:tomato}
+    hikari:
+      maximum-pool-size: 15
+      minimum-idle: 2
+      connection-timeout: 5000
+  data:
+    redis:
+      host: ${SPRING_DATA_REDIS_HOST:localhost}
+      port: ${SPRING_DATA_REDIS_PORT:6379}
+      password: ${SPRING_DATA_REDIS_PASSWORD:}
+      timeout: 2s
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+    baseline-on-migrate: false
+  mvc:
+    async:
+      request-timeout: 86400000
+
+server:
+  port: ${PORT:8080}
+  forward-headers-strategy: framework
+  compression:
+    enabled: true
+    excluded-user-agents: []
+    mime-types: application/json,text/html,text/plain,text/css,application/javascript
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /docs
+    operations-sorter: method
+    tags-sorter: alpha
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: never
+
+tomato:
+  jwt:
+    secret: ${JWT_SECRET:dev-only-change-me-to-at-least-32-bytes-secret-key!}
+    issuer: ${JWT_ISSUER:tomato-live}
+    ttl-seconds: ${JWT_TTL_SECONDS:86400}
+  eval:
+    hooks-enabled: ${ENABLE_EVAL_HOOKS:false}
+  payments:
+    webhook-secret: ${PAYMENT_WEBHOOK_SECRET:}
+    signature-tolerance-seconds: ${PAYMENT_SIGNATURE_TOLERANCE_SECONDS:300}
+  eta:
+    speed-kmh: ${ETA_SPEED_KMH:25.0}
+    prep-buffer-seconds: ${ETA_PREP_BUFFER_SECONDS:300}
+  dispatch:
+    offer-timeout-seconds: ${DISPATCH_OFFER_TIMEOUT_SECONDS:30}
+    cooldown-seconds: ${DISPATCH_COOLDOWN_SECONDS:60}
+    poll-interval-ms: ${DISPATCH_POLL_INTERVAL_MS:500}
+    sweeper-interval-ms: ${DISPATCH_SWEEPER_INTERVAL_MS:1000}
+  location:
+    db-sync-ttl-seconds: ${LOCATION_DB_SYNC_TTL_SECONDS:25}
+    offline-threshold-seconds: ${LOCATION_OFFLINE_THRESHOLD_SECONDS:60}
+    offline-sweep-interval-ms: ${LOCATION_OFFLINE_SWEEP_INTERVAL_MS:5000}
+  sse:
+    keepalive-interval-ms: ${SSE_KEEPALIVE_INTERVAL_MS:15000}
+  ai:
+    api-key: ${LLM_API_KEY:}
+    base-url: ${LLM_BASE_URL:https://api.openai.com/v1}
+    model: ${LLM_MODEL:gpt-4o-mini}
+    timeout-ms: ${LLM_TIMEOUT_MS:5000}
+  flags:
+    rate-limit-enabled: ${RATE_LIMIT_ENABLED:false}
+    surge-dispatch-enabled: ${SURGE_DISPATCH_ENABLED:false}
+    batching-enabled: ${BATCHING_ENABLED:false}
