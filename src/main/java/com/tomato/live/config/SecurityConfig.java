@@ -22,8 +22,10 @@ import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.security.oauth2.server.resource.web.BearerTokenResolver;
 import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
+import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
 import tools.jackson.databind.ObjectMapper;
 
@@ -68,7 +70,9 @@ public class SecurityConfig {
     SecurityFilterChain securityFilterChain(
             HttpSecurity http,
             JwtDecoder jwtDecoder,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            TomatoProperties properties,
+            StringRedisTemplate redisTemplate
     ) throws Exception {
         JwtAuthenticationConverter authConverter = new JwtAuthenticationConverter();
         authConverter.setJwtGrantedAuthoritiesConverter(jwt -> {
@@ -107,6 +111,7 @@ public class SecurityConfig {
                         .accessDeniedHandler((req, res, ex) ->
                                 writeError(res, objectMapper, HttpStatus.FORBIDDEN, "FORBIDDEN", "Access denied"))
                 )
+                .addFilterAfter(new RateLimitFilter(properties, redisTemplate, objectMapper), BearerTokenAuthenticationFilter.class)
                 .build();
     }
 

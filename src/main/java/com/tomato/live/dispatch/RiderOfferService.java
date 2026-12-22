@@ -154,6 +154,16 @@ public class RiderOfferService {
         rider.setActiveOrderCount(rider.getActiveOrderCount() + 1);
         riderRepository.save(rider);
 
+        List<UUID> otherActive = jdbcTemplate.query(
+                "SELECT id FROM orders WHERE assigned_rider_id = ? AND id <> ? AND status IN ('READY', 'PICKED_UP') LIMIT 1",
+                (rs, rowNum) -> UUID.fromString(rs.getString("id")),
+                riderId, order.getId()
+        );
+        String acceptMetadata = otherActive.isEmpty()
+                ? "{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + riderId + "\"}"
+                : "{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + riderId
+                        + "\",\"batched_with_order_id\":\"" + otherActive.get(0) + "\"}";
+
         OrderEvent event = new OrderEvent();
         event.setOrderId(order.getId());
         event.setEventType(OrderEventType.OFFER_ACCEPTED);
@@ -161,7 +171,7 @@ public class RiderOfferService {
         event.setToStatus(order.getStatus().name());
         event.setActorId(actor.id());
         event.setActorRole(actor.role().name());
-        event.setMetadata("{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + riderId + "\"}");
+        event.setMetadata(acceptMetadata);
         event.setCreatedAt(now);
         orderEventRepository.save(event);
 

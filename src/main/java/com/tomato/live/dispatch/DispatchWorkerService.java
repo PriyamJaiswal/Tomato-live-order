@@ -49,6 +49,8 @@ public class DispatchWorkerService {
     private final DispatchOfferRepository offerRepository;
     private final OrderEventRepository orderEventRepository;
     private final StringRedisTemplate redisTemplate;
+    private final SurgeService surgeService;
+    private final RouteBatchingService batchingService;
 
     public DispatchWorkerService(
             TomatoProperties properties,
@@ -57,7 +59,9 @@ public class DispatchWorkerService {
             OrderRepository orderRepository,
             DispatchOfferRepository offerRepository,
             OrderEventRepository orderEventRepository,
-            StringRedisTemplate redisTemplate
+            StringRedisTemplate redisTemplate,
+            SurgeService surgeService,
+            RouteBatchingService batchingService
     ) {
         this.properties = properties;
         this.jdbcTemplate = jdbcTemplate;
@@ -66,6 +70,8 @@ public class DispatchWorkerService {
         this.offerRepository = offerRepository;
         this.orderEventRepository = orderEventRepository;
         this.redisTemplate = redisTemplate;
+        this.surgeService = surgeService;
+        this.batchingService = batchingService;
     }
 
     @Scheduled(fixedDelayString = "${tomato.dispatch.poll-interval-ms:500}")
@@ -119,9 +125,9 @@ public class DispatchWorkerService {
         }
 
         Set<UUID> cooledDownRiders = findRecentlyExpiredRiders(orderId, properties.dispatch().cooldownSeconds());
-        UUID selectedRiderId = selectCandidateRider(order, cooledDownRiders);
+        SelectionResult selection = selectCandidateRider(order, cooledDownRiders);
 
-        if (selectedRiderId == null) {
+        if (selection == null) {
             // Back off slightly so we don't spin on an order with zero nearby riders
             jdbcTemplate.update(
                     """
@@ -136,6 +142,7 @@ public class DispatchWorkerService {
             return true;
         }
 
+        UUID selectedRiderId = selection.riderId();
         int timeoutSec = properties.dispatch().offerTimeoutSeconds();
         UUID offerId = UUID.randomUUID();
         int attemptNo = order.getDispatchAttempts() + 1;
@@ -161,54 +168,143 @@ public class DispatchWorkerService {
                 attemptNo, expiresAtTs, orderId
         );
 
+        String metadata = selection.batchedWithOrderId() == null
+                ? "{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + selectedRiderId + "\"}"
+                : "{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + selectedRiderId
+                        + "\",\"batched_with_order_id\":\"" + selection.batchedWithOrderId() + "\"}";
+
         OrderEvent event = new OrderEvent();
         event.setOrderId(orderId);
         event.setEventType(OrderEventType.OFFER_CREATED);
         event.setFromStatus(OrderStatus.READY.name());
         event.setToStatus(OrderStatus.READY.name());
-        event.setMetadata("{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + selectedRiderId + "\"}");
+        event.setMetadata(metadata);
         event.setCreatedAt(Instant.now());
         orderEventRepository.save(event);
 
         return true;
     }
 
-    private record Candidate(UUID riderId, double distanceKm, int activeOrderCount) {}
+    private record Candidate(UUID riderId, double distanceKm, int activeOrderCount, int capacity, double lat, double lng) {}
+    private record SelectionResult(UUID riderId, UUID batchedWithOrderId) {}
 
-    private UUID selectCandidateRider(Order order, Set<UUID> cooledDownRiders) {
+    private SelectionResult selectCandidateRider(Order order, Set<UUID> cooledDownRiders) {
+        boolean surgeMode = properties.flags().surgeDispatchEnabled();
+        boolean batchingMode = properties.flags().batchingEnabled();
+        double surgeFactor = surgeMode ? surgeService.getSurgeFactor(order.getPickupLat(), order.getPickupLng()) : 1.0;
+
         // Try Redis GEO expanding rings: 3 -> 7 -> 15 km
         for (double radiusKm : SEARCH_RINGS_KM) {
             List<Candidate> geoCandidates = queryRedisGeoCandidates(order.getPickupLat(), order.getPickupLng(), radiusKm);
-            UUID pick = pickBest(geoCandidates, cooledDownRiders);
+            SelectionResult pick = pickBest(order, geoCandidates, cooledDownRiders, radiusKm, surgeMode, surgeFactor, batchingMode);
             if (pick != null) {
                 return pick;
             }
         }
         // Fallback to PostgreSQL Haversine query when Redis GEO is empty or unavailable
         List<Candidate> dbCandidates = queryPostgresFallbackCandidates(order.getPickupLat(), order.getPickupLng(), 15.0);
-        UUID pick = pickBest(dbCandidates, cooledDownRiders);
+        SelectionResult pick = pickBest(order, dbCandidates, cooledDownRiders, 15.0, surgeMode, surgeFactor, batchingMode);
         if (pick != null) {
             return pick;
         }
         // Final fallback: allow cooled-down riders if no other eligible rider is in range
         if (!cooledDownRiders.isEmpty()) {
-            return pickBest(dbCandidates, Set.of());
+            return pickBest(order, dbCandidates, Set.of(), 15.0, surgeMode, surgeFactor, batchingMode);
         }
         return null;
     }
 
-    private UUID pickBest(List<Candidate> candidates, Set<UUID> excluded) {
-        boolean surgeMode = properties.flags().surgeDispatchEnabled();
-        return candidates.stream()
+    private SelectionResult pickBest(
+            Order targetOrder,
+            List<Candidate> candidates,
+            Set<UUID> excluded,
+            double radiusKm,
+            boolean surgeMode,
+            double surgeFactor,
+            boolean batchingMode
+    ) {
+        List<Candidate> eligible = candidates.stream()
                 .filter(c -> !excluded.contains(c.riderId()))
-                .min(surgeMode
-                        // Surge-aware dispatch weights load more heavily to spread burst orders evenly
-                        ? Comparator.comparingDouble((Candidate c) -> c.distanceKm() + (c.activeOrderCount() * 1.5))
-                                .thenComparingInt(Candidate::activeOrderCount)
-                        : Comparator.comparingDouble(Candidate::distanceKm)
-                                .thenComparingInt(Candidate::activeOrderCount))
-                .map(Candidate::riderId)
-                .orElse(null);
+                .toList();
+        if (eligible.isEmpty()) {
+            return null;
+        }
+
+        Comparator<Candidate> comparator = surgeMode
+                ? Comparator.comparingDouble((Candidate c) -> c.distanceKm() + (c.activeOrderCount() * 1.5 * surgeFactor))
+                        .thenComparingInt(Candidate::activeOrderCount)
+                        .thenComparingDouble(Candidate::distanceKm)
+                : Comparator.comparingDouble(Candidate::distanceKm)
+                        .thenComparingInt(Candidate::activeOrderCount);
+
+        // When batching is enabled, prefer idle riders in the 3 km ring unless surge_factor >= 2.0
+        boolean allowImmediateBatch = surgeMode && surgeFactor >= 2.0;
+        List<Candidate> idleInRing = eligible.stream().filter(c -> c.activeOrderCount() == 0).toList();
+
+        if (!batchingMode) {
+            return eligible.stream()
+                    .min(comparator)
+                    .map(c -> new SelectionResult(c.riderId(), null))
+                    .orElse(null);
+        }
+
+        if (!allowImmediateBatch && radiusKm <= 3.0 && !idleInRing.isEmpty()) {
+            return idleInRing.stream()
+                    .min(comparator)
+                    .map(c -> new SelectionResult(c.riderId(), null))
+                    .orElse(null);
+        }
+
+        Candidate bestCandidate = null;
+        UUID bestBatchOrderId = null;
+        double bestScore = Double.MAX_VALUE;
+
+        for (Candidate c : eligible) {
+            UUID batchedWith = null;
+            if (c.activeOrderCount() == 1) {
+                if (c.capacity() < 2) {
+                    continue;
+                }
+                List<Order> active = findActiveOrdersForRider(c.riderId());
+                if (active.size() != 1) {
+                    continue;
+                }
+                RouteBatchingService.BatchEvaluation eval = batchingService.evaluate(active.get(0), targetOrder, c.lat(), c.lng());
+                if (!eval.eligible()) {
+                    continue;
+                }
+                if (!allowImmediateBatch && radiusKm <= 3.0 && !idleInRing.isEmpty()
+                        && eval.detourKm() >= RouteBatchingService.IMMEDIATE_BATCH_DETOUR_KM) {
+                    continue;
+                }
+                batchedWith = eval.existingOrderId();
+            } else if (c.activeOrderCount() > 1) {
+                // Batching caps strictly at 2 concurrent orders
+                continue;
+            }
+
+            double score = surgeMode
+                    ? c.distanceKm() + (c.activeOrderCount() * 1.5 * surgeFactor)
+                    : c.distanceKm();
+            if (score < bestScore) {
+                bestScore = score;
+                bestCandidate = c;
+                bestBatchOrderId = batchedWith;
+            }
+        }
+
+        return bestCandidate == null ? null : new SelectionResult(bestCandidate.riderId(), bestBatchOrderId);
+    }
+
+    private List<Order> findActiveOrdersForRider(UUID riderId) {
+        List<UUID> ids = jdbcTemplate.query(
+                "SELECT id FROM orders WHERE assigned_rider_id = ? AND status IN ('READY', 'PICKED_UP')",
+                (rs, rowNum) -> UUID.fromString(rs.getString("id")),
+                riderId
+        );
+        return ids.stream().map(id -> orderRepository.findById(id).orElse(null))
+                .filter(java.util.Objects::nonNull)
+                .toList();
     }
 
     private List<Candidate> queryRedisGeoCandidates(double lat, double lng, double radiusKm) {
@@ -232,7 +328,7 @@ public class DispatchWorkerService {
 
             return jdbcTemplate.query(
                     """
-                    SELECT id, active_order_count
+                    SELECT id, active_order_count, capacity, last_lat, last_lng
                     FROM riders
                     WHERE id = ANY(?)
                       AND is_online = TRUE
@@ -240,7 +336,14 @@ public class DispatchWorkerService {
                     """,
                     (rs, rowNum) -> {
                         UUID id = UUID.fromString(rs.getString("id"));
-                        return new Candidate(id, distanceById.getOrDefault(id, Double.MAX_VALUE), rs.getInt("active_order_count"));
+                        return new Candidate(
+                                id,
+                                distanceById.getOrDefault(id, Double.MAX_VALUE),
+                                rs.getInt("active_order_count"),
+                                rs.getInt("capacity"),
+                                rs.getDouble("last_lat"),
+                                rs.getDouble("last_lng")
+                        );
                     },
                     (Object) ids.toArray(UUID[]::new)
             );
@@ -253,7 +356,7 @@ public class DispatchWorkerService {
     private List<Candidate> queryPostgresFallbackCandidates(double pickupLat, double pickupLng, double maxKm) {
         List<Candidate> rows = jdbcTemplate.query(
                 """
-                SELECT id, last_lat, last_lng, active_order_count
+                SELECT id, last_lat, last_lng, active_order_count, capacity
                 FROM riders
                 WHERE is_online = TRUE
                   AND active_order_count < capacity
@@ -261,8 +364,10 @@ public class DispatchWorkerService {
                 """,
                 (rs, rowNum) -> {
                     UUID id = UUID.fromString(rs.getString("id"));
-                    double dist = GeoMath.haversineKm(pickupLat, pickupLng, rs.getDouble("last_lat"), rs.getDouble("last_lng"));
-                    return new Candidate(id, dist, rs.getInt("active_order_count"));
+                    double lat = rs.getDouble("last_lat");
+                    double lng = rs.getDouble("last_lng");
+                    double dist = GeoMath.haversineKm(pickupLat, pickupLng, lat, lng);
+                    return new Candidate(id, dist, rs.getInt("active_order_count"), rs.getInt("capacity"), lat, lng);
                 }
         );
         return rows.stream().filter(c -> c.distanceKm() <= maxKm).toList();

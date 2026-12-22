@@ -20,8 +20,9 @@ Real-time food order dispatch, tracking, signed payment webhooks, and grounded A
 | **M5** SSE Live Tracking & ETA | Implemented | `GET /api/orders/:id/track`, subscribe-first Redis Pub/Sub snapshot-then-stream buffer, `EmitterHandle` w/ `ReentrantLock` + latest-pending location slot, 15s `: keep-alive`, Haversine ETA (`25 km/h`) |
 | **M6** Payment Webhooks | Implemented | Raw-body HMAC-SHA256 `X-Signature` (`|now - t| <= 300s`, constant-time compare over all `v1=` values), duplicate `event_id` returns **`200 OK` (`already_processed`)**, `400 AMOUNT_MISMATCH` keeps `PENDING`, `PAYMENT_AFTER_CANCEL` audit event |
 | **M7** AI Support & Delay Classifier | Implemented | `POST /api/support/ask` + admin `GET /api/ops/delays`, exact 4 read-only tools, optional OpenAI-compatible HTTP client (5s timeout, no `@Transactional`), grounding check + deterministic fallback |
-| **Bonus #1** Rate Limiting | Flag-gated | `RATE_LIMIT_ENABLED=false` (Redis Lua sliding window, `429` + `Retry-After`) |
-| **Bonus #2** Surge-Aware Dispatch | Flag-gated | `SURGE_DISPATCH_ENABLED=false` (load-weighted candidate scoring) |
+| **Bonus #1** Rate Limiting | Flag-gated | `RATE_LIMIT_ENABLED=false` (4 sliding-window tiers: `AUTH` 20/min IP, `SUPPORT` 20/min Actor, `LOCATION` 120/min Actor, `DEFAULT` 120/min Actor/IP; post-auth JWT `sub` keying, `X-RateLimit-*` & `Retry-After`, fail-open Redis) |
+| **Bonus #2** Surge-Aware Dispatch | Flag-gated | `SURGE_DISPATCH_ENABLED=false` (`0.02°` grid cells, `clamp(demand/max(1,supply), 1.0, 3.0)` cached 10s in Redis, score `distanceKm + activeOrderCount * 1.5 * surgeFactor`, `ADMIN`-only `GET /api/ops/surge`) |
+| **Bonus #3** 2-Order Route Batching | Flag-gated | `BATCHING_ENABLED=false` (`capacity >= 2`, 1 active Order, restaurant `<= 1.5 km`, drop-off `<= 3.0 km`, detour `<= 2.0 km`, zero Flyway migration via `order_events.metadata`, nearest-next-stop batched ETA) |
 | **G1** Integration Tests | Added | `TomatoLiveIntegrationTests.java` (Testcontainers `postgres:16-alpine` & `redis:7-alpine`) |
 | **G2** Concurrency Simulator | Added | `scripts/simulator.py` (100 moving riders, 300 orders over 2 min) |
 
