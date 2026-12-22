@@ -1,0 +1,21 @@
+{$DOMAIN::80} {
+	# Redact query strings from access logs so SSE ?token= JWTs are never logged.
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace token REDACTED
+				}
+			}
+		}
+	}
+
+	reverse_proxy app:8080 {
+		# Disable proxy buffering for live SSE streaming
+		flush_interval -1
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+}
