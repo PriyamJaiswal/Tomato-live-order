@@ -1,6 +1,7 @@
 package com.tomato.live.config;
 
 import com.tomato.live.common.ErrorResponse;
+import com.tomato.live.common.SharedUtils;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -29,7 +30,6 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private static final Logger log = LoggerFactory.getLogger(RateLimitFilter.class);
     private static final long WINDOW_MS = 60_000L;
     private static final Pattern LOCATION_PATH = Pattern.compile("^/api/riders/[^/]+/location$");
-    private static final Pattern SSE_TRACK_PATH = Pattern.compile("^/api/orders/[^/]+/track$");
 
     // Returns {allowed (1|0), remaining, retry_after_ms}
     @SuppressWarnings("rawtypes")
@@ -99,7 +99,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
                 || path.startsWith("/swagger-ui/")
                 || path.startsWith("/v3/api-docs")
                 || path.equals("/api/payments/webhook")
-                || ("GET".equalsIgnoreCase(request.getMethod()) && SSE_TRACK_PATH.matcher(path).matches())) {
+                || ("GET".equalsIgnoreCase(request.getMethod()) && SharedUtils.SSE_TRACK_PATH.matcher(path).matches())) {
             return true;
         }
         return properties.eval().hooksEnabled() && path.equals("/api/eval/actors");

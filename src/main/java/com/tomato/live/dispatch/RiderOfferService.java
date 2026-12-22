@@ -2,27 +2,25 @@ package com.tomato.live.dispatch;
 
 import com.tomato.live.auth.CurrentUser;
 import com.tomato.live.common.ApiException;
+import com.tomato.live.common.SharedUtils;
 import com.tomato.live.domain.DispatchOffer;
 import com.tomato.live.domain.DispatchOfferRepository;
 import com.tomato.live.domain.OfferStatus;
 import com.tomato.live.domain.Order;
-import com.tomato.live.domain.OrderEvent;
-import com.tomato.live.domain.OrderEventRepository;
 import com.tomato.live.domain.OrderEventType;
+import com.tomato.live.domain.OrderEventWriter;
 import com.tomato.live.domain.OrderRepository;
 import com.tomato.live.domain.OrderStatus;
 import com.tomato.live.domain.Rider;
 import com.tomato.live.domain.RiderRepository;
 import com.tomato.live.domain.Role;
 import com.tomato.live.rider.RiderLocationService;
-import com.tomato.live.tracking.EtaCalculator;
+import com.tomato.live.tracking.EtaResolver;
 import com.tomato.live.tracking.TrackingEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Instant;
 import java.util.List;
@@ -34,9 +32,9 @@ public class RiderOfferService {
     private final OrderRepository orderRepository;
     private final DispatchOfferRepository offerRepository;
     private final RiderRepository riderRepository;
-    private final OrderEventRepository orderEventRepository;
+    private final OrderEventWriter eventWriter;
     private final RiderLocationService locationService;
-    private final EtaCalculator etaCalculator;
+    private final EtaResolver etaResolver;
     private final TrackingEventPublisher trackingPublisher;
 
     public RiderOfferService(
@@ -44,18 +42,18 @@ public class RiderOfferService {
             OrderRepository orderRepository,
             DispatchOfferRepository offerRepository,
             RiderRepository riderRepository,
-            OrderEventRepository orderEventRepository,
+            OrderEventWriter eventWriter,
             RiderLocationService locationService,
-            EtaCalculator etaCalculator,
+            EtaResolver etaResolver,
             TrackingEventPublisher trackingPublisher
     ) {
         this.jdbcTemplate = jdbcTemplate;
         this.orderRepository = orderRepository;
         this.offerRepository = offerRepository;
         this.riderRepository = riderRepository;
-        this.orderEventRepository = orderEventRepository;
+        this.eventWriter = eventWriter;
         this.locationService = locationService;
-        this.etaCalculator = etaCalculator;
+        this.etaResolver = etaResolver;
         this.trackingPublisher = trackingPublisher;
     }
 
@@ -159,28 +157,18 @@ public class RiderOfferService {
                 (rs, rowNum) -> UUID.fromString(rs.getString("id")),
                 riderId, order.getId()
         );
-        String acceptMetadata = otherActive.isEmpty()
-                ? "{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + riderId + "\"}"
-                : "{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + riderId
-                        + "\",\"batched_with_order_id\":\"" + otherActive.get(0) + "\"}";
+        UUID batchedWith = otherActive.isEmpty() ? null : otherActive.get(0);
+        eventWriter.recordOfferEvent(
+                order.getId(), OrderEventType.OFFER_ACCEPTED, order.getStatus(),
+                offerId, riderId, batchedWith, actor, now
+        );
 
-        OrderEvent event = new OrderEvent();
-        event.setOrderId(order.getId());
-        event.setEventType(OrderEventType.OFFER_ACCEPTED);
-        event.setFromStatus(order.getStatus().name());
-        event.setToStatus(order.getStatus().name());
-        event.setActorId(actor.id());
-        event.setActorRole(actor.role().name());
-        event.setMetadata(acceptMetadata);
-        event.setCreatedAt(now);
-        orderEventRepository.save(event);
-
-        Long eta = etaCalculator.computeEtaSeconds(order, rider.getLastLat(), rider.getLastLng());
+        Long eta = etaResolver.resolveEtaWithCoords(order, rider.getLastLat(), rider.getLastLng());
         long version = order.getVersion();
         UUID orderId = order.getId();
         String statusStr = order.getStatus().name();
 
-        runAfterCommit(() -> {
+        SharedUtils.runAfterCommit(() -> {
             locationService.refreshActiveOrdersCache(riderId);
             trackingPublisher.publishStatus(orderId, statusStr, version, riderId, eta);
         });
@@ -193,19 +181,6 @@ public class RiderOfferService {
     private void checkRiderAccess(CurrentUser actor, UUID riderId) {
         if (!actor.isAdmin() && (actor.role() != Role.RIDER || !actor.id().equals(riderId))) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "Not authorized to access this rider's offers");
-        }
-    }
-
-    private void runAfterCommit(Runnable action) {
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    action.run();
-                }
-            });
-        } else {
-            action.run();
         }
     }
 }

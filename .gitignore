@@ -58,3 +58,7 @@ desktop.ini
 
 ### Local Scratch ###
 .scratch/
+
+# Python bytecode
+__pycache__/
+*.pyc

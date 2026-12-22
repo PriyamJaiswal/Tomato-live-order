@@ -5,9 +5,8 @@ import com.tomato.live.domain.DispatchOffer;
 import com.tomato.live.domain.DispatchOfferRepository;
 import com.tomato.live.domain.OfferStatus;
 import com.tomato.live.domain.Order;
-import com.tomato.live.domain.OrderEvent;
-import com.tomato.live.domain.OrderEventRepository;
 import com.tomato.live.domain.OrderEventType;
+import com.tomato.live.domain.OrderEventWriter;
 import com.tomato.live.domain.OrderRepository;
 import com.tomato.live.domain.OrderStatus;
 import com.tomato.live.order.OrderService;
@@ -47,7 +46,7 @@ public class DispatchWorkerService {
     private final TransactionTemplate transactionTemplate;
     private final OrderRepository orderRepository;
     private final DispatchOfferRepository offerRepository;
-    private final OrderEventRepository orderEventRepository;
+    private final OrderEventWriter eventWriter;
     private final StringRedisTemplate redisTemplate;
     private final SurgeService surgeService;
     private final RouteBatchingService batchingService;
@@ -58,7 +57,7 @@ public class DispatchWorkerService {
             TransactionTemplate transactionTemplate,
             OrderRepository orderRepository,
             DispatchOfferRepository offerRepository,
-            OrderEventRepository orderEventRepository,
+            OrderEventWriter eventWriter,
             StringRedisTemplate redisTemplate,
             SurgeService surgeService,
             RouteBatchingService batchingService
@@ -68,7 +67,7 @@ public class DispatchWorkerService {
         this.transactionTemplate = transactionTemplate;
         this.orderRepository = orderRepository;
         this.offerRepository = offerRepository;
-        this.orderEventRepository = orderEventRepository;
+        this.eventWriter = eventWriter;
         this.redisTemplate = redisTemplate;
         this.surgeService = surgeService;
         this.batchingService = batchingService;
@@ -168,19 +167,10 @@ public class DispatchWorkerService {
                 attemptNo, expiresAtTs, orderId
         );
 
-        String metadata = selection.batchedWithOrderId() == null
-                ? "{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + selectedRiderId + "\"}"
-                : "{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + selectedRiderId
-                        + "\",\"batched_with_order_id\":\"" + selection.batchedWithOrderId() + "\"}";
-
-        OrderEvent event = new OrderEvent();
-        event.setOrderId(orderId);
-        event.setEventType(OrderEventType.OFFER_CREATED);
-        event.setFromStatus(OrderStatus.READY.name());
-        event.setToStatus(OrderStatus.READY.name());
-        event.setMetadata(metadata);
-        event.setCreatedAt(Instant.now());
-        orderEventRepository.save(event);
+        eventWriter.recordOfferEvent(
+                orderId, OrderEventType.OFFER_CREATED, OrderStatus.READY,
+                offerId, selectedRiderId, selection.batchedWithOrderId(), null, Instant.now()
+        );
 
         return true;
     }
@@ -230,16 +220,10 @@ public class DispatchWorkerService {
             return null;
         }
 
-        Comparator<Candidate> comparator = surgeMode
-                ? Comparator.comparingDouble((Candidate c) -> c.distanceKm() + (c.activeOrderCount() * 1.5 * surgeFactor))
-                        .thenComparingInt(Candidate::activeOrderCount)
-                        .thenComparingDouble(Candidate::distanceKm)
-                : Comparator.comparingDouble(Candidate::distanceKm)
-                        .thenComparingInt(Candidate::activeOrderCount);
-
-        // When batching is enabled, prefer idle riders in the 3 km ring unless surge_factor >= 2.0
-        boolean allowImmediateBatch = surgeMode && surgeFactor >= 2.0;
-        List<Candidate> idleInRing = eligible.stream().filter(c -> c.activeOrderCount() == 0).toList();
+        Comparator<Candidate> comparator = Comparator
+                .comparingDouble((Candidate c) -> scoreCandidate(c, surgeMode, surgeFactor))
+                .thenComparingInt(Candidate::activeOrderCount)
+                .thenComparingDouble(Candidate::distanceKm);
 
         if (!batchingMode) {
             return eligible.stream()
@@ -248,12 +232,10 @@ public class DispatchWorkerService {
                     .orElse(null);
         }
 
-        if (!allowImmediateBatch && radiusKm <= 3.0 && !idleInRing.isEmpty()) {
-            return idleInRing.stream()
-                    .min(comparator)
-                    .map(c -> new SelectionResult(c.riderId(), null))
-                    .orElse(null);
-        }
+        // When batching is enabled, idle riders in the 3 km ring are preferred UNLESS
+        // surge_factor >= 2.0 OR a batch candidate has detour < IMMEDIATE_BATCH_DETOUR_KM (0.5 km).
+        boolean allowImmediateBatch = surgeMode && surgeFactor >= 2.0;
+        boolean hasIdleInRing = radiusKm <= 3.0 && eligible.stream().anyMatch(c -> c.activeOrderCount() == 0);
 
         Candidate bestCandidate = null;
         UUID bestBatchOrderId = null;
@@ -273,7 +255,7 @@ public class DispatchWorkerService {
                 if (!eval.eligible()) {
                     continue;
                 }
-                if (!allowImmediateBatch && radiusKm <= 3.0 && !idleInRing.isEmpty()
+                if (!allowImmediateBatch && hasIdleInRing
                         && eval.detourKm() >= RouteBatchingService.IMMEDIATE_BATCH_DETOUR_KM) {
                     continue;
                 }
@@ -283,9 +265,7 @@ public class DispatchWorkerService {
                 continue;
             }
 
-            double score = surgeMode
-                    ? c.distanceKm() + (c.activeOrderCount() * 1.5 * surgeFactor)
-                    : c.distanceKm();
+            double score = scoreCandidate(c, surgeMode, surgeFactor);
             if (score < bestScore) {
                 bestScore = score;
                 bestCandidate = c;
@@ -296,15 +276,19 @@ public class DispatchWorkerService {
         return bestCandidate == null ? null : new SelectionResult(bestCandidate.riderId(), bestBatchOrderId);
     }
 
+    private static double scoreCandidate(Candidate c, boolean surgeMode, double surgeFactor) {
+        return surgeMode
+                ? c.distanceKm() + (c.activeOrderCount() * 1.5 * surgeFactor)
+                : c.distanceKm();
+    }
+
     private List<Order> findActiveOrdersForRider(UUID riderId) {
         List<UUID> ids = jdbcTemplate.query(
                 "SELECT id FROM orders WHERE assigned_rider_id = ? AND status IN ('READY', 'PICKED_UP')",
                 (rs, rowNum) -> UUID.fromString(rs.getString("id")),
                 riderId
         );
-        return ids.stream().map(id -> orderRepository.findById(id).orElse(null))
-                .filter(java.util.Objects::nonNull)
-                .toList();
+        return ids.isEmpty() ? List.of() : orderRepository.findAllById(ids);
     }
 
     private List<Candidate> queryRedisGeoCandidates(double lat, double lng, double radiusKm) {
@@ -451,14 +435,10 @@ public class DispatchWorkerService {
                 orderId
         );
 
-        OrderEvent event = new OrderEvent();
-        event.setOrderId(orderId);
-        event.setEventType(OrderEventType.OFFER_EXPIRED);
-        event.setFromStatus(order.getStatus().name());
-        event.setToStatus(order.getStatus().name());
-        event.setMetadata("{\"offer_id\":\"" + offerId + "\",\"rider_id\":\"" + offer.getRiderId() + "\"}");
-        event.setCreatedAt(Instant.now());
-        orderEventRepository.save(event);
+        eventWriter.recordOfferEvent(
+                orderId, OrderEventType.OFFER_EXPIRED, order.getStatus(),
+                offerId, offer.getRiderId(), null, null, Instant.now()
+        );
         return true;
     }
 }

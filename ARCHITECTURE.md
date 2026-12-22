@@ -156,9 +156,9 @@ Every mutating transaction touching dispatch state acquires row locks in one str
 - **`DelayClassifier`** taxonomy: `NONE`, `PAYMENT_PENDING`, `RESTAURANT_PREP_DELAY`, `NO_RIDER_AVAILABLE` (requires `NOT hasPendingOffer`), `RIDER_OFFLINE`, `PICKUP_DELAY`, `TRANSIT_DELAY`. Also exposed via admin-only `GET /api/ops/delays`.
 
 ### Bonus Extensions (All Flag-Gated)
-1. **Rate limiting** (`RATE_LIMIT_ENABLED`, default `false` until G2 passes live): Redis Lua sliding window returning `429 Too Many Requests` + `Retry-After`.
-2. **Surge-aware dispatch** (`SURGE_DISPATCH_ENABLED`, default `false`): boosts score weighting using local demand/supply ratio without altering lock order or capacity checks.
-3. **2-order route batching** (`BATCHING_ENABLED`, default `false`, build last): allows riders with `capacity >= 2` holding 1 `READY`/`PICKED_UP` order to receive a second order from a nearby restaurant (`<= 1.5 km`) with aligned drop-offs (`<= 3 km` / detour cap).
+1. **Rate limiting** (`RATE_LIMIT_ENABLED`, default `false` until G2 passes live): 4 tiered Redis Lua sliding-window buckets (`AUTH` 20/min IP, `SUPPORT` 20/min Actor, `LOCATION` 120/min Actor, `DEFAULT` 120/min Actor/IP), post-auth verified JWT `sub` keying, `X-RateLimit-*` headers + dynamic `Retry-After`, exempt health/docs/webhook/SSE/`eval/actors`, fail-open Redis.
+2. **Surge-aware dispatch** (`SURGE_DISPATCH_ENABLED`, default `false`): `0.02°` (~2.2 km) grid cells, `surge_factor = clamp(demand / max(1, supply), 1.0, 3.0)` cached 10s in Redis (SQL bounding-box fallback on miss/error), scoring `distanceKm + (activeOrderCount * 1.5 * surgeFactor)`, `ADMIN`-only `GET /api/ops/surge`; `Order.total` unchanged.
+3. **2-order route batching** (`BATCHING_ENABLED`, default `false`): allows riders with `capacity >= 2` holding 1 `READY`/`PICKED_UP` order to receive a second order from a nearby restaurant (`<= 1.5 km`), aligned drop-offs (`<= 3.0 km`), and detour `<= 2.0 km` (idle riders in 3 km preferred unless `surge_factor >= 2.0` or detour `< 0.5 km`); co-assigned `batched_with_order_id` logged via `OrderEventWriter` (no V2 migration); nearest-next-stop batched ETA wired via `EtaResolver`.
 
 ---
 

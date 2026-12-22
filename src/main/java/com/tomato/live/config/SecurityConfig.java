@@ -2,6 +2,7 @@ package com.tomato.live.config;
 
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 import com.tomato.live.common.ErrorResponse;
+import com.tomato.live.common.SharedUtils;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -34,11 +35,9 @@ import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.regex.Pattern;
 
 @Configuration
 public class SecurityConfig {
-    private static final Pattern SSE_TRACK_PATH = Pattern.compile("^/api/orders/[^/]+/track$");
 
     @Bean
     SecretKey jwtSecretKey(TomatoProperties properties) {
@@ -122,7 +121,7 @@ public class SecurityConfig {
             if (headerToken != null) {
                 return headerToken;
             }
-            if ("GET".equalsIgnoreCase(request.getMethod()) && SSE_TRACK_PATH.matcher(request.getRequestURI()).matches()) {
+            if ("GET".equalsIgnoreCase(request.getMethod()) && SharedUtils.SSE_TRACK_PATH.matcher(request.getRequestURI()).matches()) {
                 String queryToken = request.getParameter("token");
                 if (queryToken != null && !queryToken.isBlank()) {
                     return queryToken;

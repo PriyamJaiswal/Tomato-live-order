@@ -1,5 +1,4 @@
 -- Tomato Live V1 Schema (Flyway)
--- Copy to src/main/resources/db/migration/V1__init.sql during implementation.
 -- Immutable after first deployment; use V2__*.sql for subsequent changes.
 
 CREATE TABLE users (

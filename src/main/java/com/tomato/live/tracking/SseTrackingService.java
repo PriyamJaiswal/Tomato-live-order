@@ -36,7 +36,7 @@ public class SseTrackingService {
 
     private final OrderRepository orderRepository;
     private final RiderRepository riderRepository;
-    private final EtaCalculator etaCalculator;
+    private final EtaResolver etaResolver;
     private final RedisMessageListenerContainer listenerContainer;
     private final ObjectMapper objectMapper;
     private final Set<EmitterHandle> activeHandles = ConcurrentHashMap.newKeySet();
@@ -44,13 +44,13 @@ public class SseTrackingService {
     public SseTrackingService(
             OrderRepository orderRepository,
             RiderRepository riderRepository,
-            EtaCalculator etaCalculator,
+            EtaResolver etaResolver,
             RedisMessageListenerContainer listenerContainer,
             ObjectMapper objectMapper
     ) {
         this.orderRepository = orderRepository;
         this.riderRepository = riderRepository;
-        this.etaCalculator = etaCalculator;
+        this.etaResolver = etaResolver;
         this.listenerContainer = listenerContainer;
         this.objectMapper = objectMapper;
     }
@@ -98,7 +98,7 @@ public class SseTrackingService {
                     riderLng = rider.getLastLng();
                 }
             }
-            Long eta = etaCalculator.computeEtaSeconds(snapshotOrder, riderLat, riderLng);
+            Long eta = etaResolver.resolveEtaWithCoords(snapshotOrder, riderLat, riderLng);
 
             Map<String, Object> snapshot = new LinkedHashMap<>();
             snapshot.put("order_id", snapshotOrder.getId().toString());

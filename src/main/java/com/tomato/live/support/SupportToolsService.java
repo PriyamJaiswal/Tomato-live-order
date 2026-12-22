@@ -1,17 +1,14 @@
 package com.tomato.live.support;
 
-import com.tomato.live.domain.DispatchOfferRepository;
-import com.tomato.live.domain.OfferStatus;
 import com.tomato.live.domain.Order;
 import com.tomato.live.domain.OrderEvent;
 import com.tomato.live.domain.OrderEventRepository;
 import com.tomato.live.domain.Rider;
 import com.tomato.live.domain.RiderRepository;
-import com.tomato.live.tracking.EtaCalculator;
+import com.tomato.live.tracking.EtaResolver;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,22 +21,19 @@ import java.util.UUID;
 public class SupportToolsService {
     private final OrderEventRepository orderEventRepository;
     private final RiderRepository riderRepository;
-    private final DispatchOfferRepository offerRepository;
-    private final EtaCalculator etaCalculator;
-    private final DelayClassifier delayClassifier;
+    private final EtaResolver etaResolver;
+    private final DelayClassificationService delayClassificationService;
 
     public SupportToolsService(
             OrderEventRepository orderEventRepository,
             RiderRepository riderRepository,
-            DispatchOfferRepository offerRepository,
-            EtaCalculator etaCalculator,
-            DelayClassifier delayClassifier
+            EtaResolver etaResolver,
+            DelayClassificationService delayClassificationService
     ) {
         this.orderEventRepository = orderEventRepository;
         this.riderRepository = riderRepository;
-        this.offerRepository = offerRepository;
-        this.etaCalculator = etaCalculator;
-        this.delayClassifier = delayClassifier;
+        this.etaResolver = etaResolver;
+        this.delayClassificationService = delayClassificationService;
     }
 
     @Transactional(readOnly = true)
@@ -81,7 +75,7 @@ public class SupportToolsService {
                 : riderRepository.findById(order.getAssignedRiderId()).orElse(null);
         Double lat = rider == null ? null : rider.getLastLat();
         Double lng = rider == null ? null : rider.getLastLng();
-        Long eta = etaCalculator.computeEtaSeconds(order, lat, lng);
+        Long eta = etaResolver.resolveEtaWithCoords(order, lat, lng);
 
         Map<String, Object> tracking = new LinkedHashMap<>();
         tracking.put("rider_online", rider != null && rider.isOnline());
@@ -94,12 +88,6 @@ public class SupportToolsService {
 
     @Transactional(readOnly = true)
     public DelayReason classifyDelay(Order order) {
-        Rider rider = order.getAssignedRiderId() == null
-                ? null
-                : riderRepository.findById(order.getAssignedRiderId()).orElse(null);
-        boolean hasPendingOffer = !offerRepository
-                .findByOrderIdAndStatusIn(order.getId(), List.of(OfferStatus.PENDING))
-                .isEmpty();
-        return delayClassifier.classify(order, rider, hasPendingOffer, Instant.now());
+        return delayClassificationService.classifyOrder(order);
     }
 }

@@ -1,13 +1,11 @@
 {$DOMAIN::80} {
-	# Redact query strings from access logs so SSE ?token= JWTs are never logged.
+	# Redact all query strings from access logs so SSE ?token= JWTs are never logged.
 	log {
 		output stdout
 		format filter {
 			wrap json
 			fields {
-				request>uri query {
-					replace token REDACTED
-				}
+				request>uri regexp "\?.*$" ""
 			}
 		}
 	}

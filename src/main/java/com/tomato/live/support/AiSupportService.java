@@ -6,8 +6,6 @@ import com.tomato.live.config.TomatoProperties;
 import com.tomato.live.domain.Order;
 import com.tomato.live.domain.OrderRepository;
 import com.tomato.live.domain.OrderStatus;
-import com.tomato.live.domain.Rider;
-import com.tomato.live.domain.RiderRepository;
 import com.tomato.live.domain.Role;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,9 +19,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
-import java.time.Instant;
-import java.util.EnumMap;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,25 +33,22 @@ public class AiSupportService {
 
     private final TomatoProperties properties;
     private final OrderRepository orderRepository;
-    private final RiderRepository riderRepository;
     private final SupportToolsService toolsService;
-    private final DelayClassifier delayClassifier;
+    private final DelayClassificationService delayClassificationService;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
 
     public AiSupportService(
             TomatoProperties properties,
             OrderRepository orderRepository,
-            RiderRepository riderRepository,
             SupportToolsService toolsService,
-            DelayClassifier delayClassifier,
+            DelayClassificationService delayClassificationService,
             ObjectMapper objectMapper
     ) {
         this.properties = properties;
         this.orderRepository = orderRepository;
-        this.riderRepository = riderRepository;
         this.toolsService = toolsService;
-        this.delayClassifier = delayClassifier;
+        this.delayClassificationService = delayClassificationService;
         this.objectMapper = objectMapper;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofMillis(Math.max(1000, properties.ai().timeoutMs())))
@@ -121,21 +113,7 @@ public class AiSupportService {
         if (!actor.isAdmin()) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "Admin access required");
         }
-        Instant now = Instant.now();
-        List<Order> activeOrders = orderRepository.findAll().stream()
-                .filter(o -> o.getStatus() != OrderStatus.DELIVERED && o.getStatus() != OrderStatus.CANCELLED)
-                .toList();
-
-        Map<DelayReason, List<String>> grouped = new EnumMap<>(DelayReason.class);
-        for (DelayReason r : DelayReason.values()) {
-            grouped.put(r, new ArrayList<>());
-        }
-        for (Order o : activeOrders) {
-            Rider rider = o.getAssignedRiderId() == null ? null : riderRepository.findById(o.getAssignedRiderId()).orElse(null);
-            DelayReason reason = delayClassifier.classify(o, rider, false, now);
-            grouped.get(reason).add(o.getId().toString());
-        }
-
+        Map<DelayReason, List<String>> grouped = delayClassificationService.classifyActiveOrders();
         Map<String, Object> summary = new LinkedHashMap<>();
         grouped.forEach((reason, ids) -> summary.put(reason.name(), Map.of(
                 "count", ids.size(),

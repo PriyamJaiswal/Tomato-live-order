@@ -2,23 +2,22 @@ package com.tomato.live.order;
 
 import com.tomato.live.auth.CurrentUser;
 import com.tomato.live.common.ApiException;
+import com.tomato.live.common.SharedUtils;
 import com.tomato.live.domain.DispatchOffer;
 import com.tomato.live.domain.DispatchOfferRepository;
 import com.tomato.live.domain.OfferStatus;
 import com.tomato.live.domain.Order;
-import com.tomato.live.domain.OrderEvent;
-import com.tomato.live.domain.OrderEventRepository;
 import com.tomato.live.domain.OrderEventType;
+import com.tomato.live.domain.OrderEventWriter;
 import com.tomato.live.domain.OrderRepository;
 import com.tomato.live.domain.OrderStatus;
 import com.tomato.live.domain.PaymentStatus;
 import com.tomato.live.domain.Restaurant;
 import com.tomato.live.domain.RestaurantRepository;
-import com.tomato.live.domain.Rider;
 import com.tomato.live.domain.RiderRepository;
 import com.tomato.live.domain.Role;
 import com.tomato.live.rider.RiderLocationService;
-import com.tomato.live.tracking.EtaCalculator;
+import com.tomato.live.tracking.EtaResolver;
 import com.tomato.live.tracking.TrackingEventPublisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,8 +25,6 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
@@ -43,39 +40,39 @@ public class OrderService {
     public static final String DISPATCH_NUDGE_CHANNEL = "dispatch:nudge";
 
     private final OrderRepository orderRepository;
-    private final OrderEventRepository orderEventRepository;
+    private final OrderEventWriter eventWriter;
     private final RestaurantRepository restaurantRepository;
     private final DispatchOfferRepository dispatchOfferRepository;
     private final RiderRepository riderRepository;
     private final IdempotencyService idempotencyService;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
-    private final EtaCalculator etaCalculator;
+    private final EtaResolver etaResolver;
     private final TrackingEventPublisher trackingPublisher;
     private final RiderLocationService locationService;
 
     public OrderService(
             OrderRepository orderRepository,
-            OrderEventRepository orderEventRepository,
+            OrderEventWriter eventWriter,
             RestaurantRepository restaurantRepository,
             DispatchOfferRepository dispatchOfferRepository,
             RiderRepository riderRepository,
             IdempotencyService idempotencyService,
             StringRedisTemplate redisTemplate,
             ObjectMapper objectMapper,
-            EtaCalculator etaCalculator,
+            EtaResolver etaResolver,
             TrackingEventPublisher trackingPublisher,
             RiderLocationService locationService
     ) {
         this.orderRepository = orderRepository;
-        this.orderEventRepository = orderEventRepository;
+        this.eventWriter = eventWriter;
         this.restaurantRepository = restaurantRepository;
         this.dispatchOfferRepository = dispatchOfferRepository;
         this.riderRepository = riderRepository;
         this.idempotencyService = idempotencyService;
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
-        this.etaCalculator = etaCalculator;
+        this.etaResolver = etaResolver;
         this.trackingPublisher = trackingPublisher;
         this.locationService = locationService;
     }
@@ -84,7 +81,7 @@ public class OrderService {
 
     @Transactional
     public CreateOrderResult createOrder(CurrentUser actor, String idempotencyKey, OrderDtos.CreateOrderRequest req) {
-        if (actor.role() != Role.CUSTOMER && !actor.isAdmin()) {
+        if (actor.role() != Role.CUSTOMER) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "Only CUSTOMER can create orders");
         }
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
@@ -95,7 +92,7 @@ public class OrderService {
         }
         double dropLat = req.resolveDropLat();
         double dropLng = req.resolveDropLng();
-        validateCoords(dropLat, dropLng);
+        SharedUtils.validateCoords(dropLat, dropLng);
 
         List<OrderDtos.OrderItem> items = req.items() == null ? List.of() : req.items();
         BigDecimal total = computeTotal(items);
@@ -145,7 +142,7 @@ public class OrderService {
         }
 
         orderRepository.save(order);
-        appendEvent(order.getId(), OrderEventType.ORDER_CREATED, null, OrderStatus.PLACED.name(), actor, "{}", now);
+        eventWriter.record(order.getId(), OrderEventType.ORDER_CREATED, null, OrderStatus.PLACED.name(), actor, java.util.Map.of(), now);
         return new CreateOrderResult(HttpStatus.CREATED.value(), responseJson);
     }
 
@@ -154,7 +151,7 @@ public class OrderService {
         Order order = orderRepository.findById(orderId)
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ORDER_NOT_FOUND", "Order not found"));
         OrderStateMachine.checkReadAccess(order, actor);
-        return OrderDtos.OrderResponse.from(order, computeOrderEta(order));
+        return OrderDtos.OrderResponse.from(order, etaResolver.resolveEta(order));
     }
 
     @Transactional
@@ -190,7 +187,7 @@ public class OrderService {
                 order.setReadyAt(now);
                 order.setNextDispatchAt(now);
                 UUID idToNudge = order.getId();
-                runAfterCommit(() -> publishDispatchNudge(idToNudge));
+                SharedUtils.runAfterCommit(() -> publishDispatchNudge(idToNudge));
             }
             case PICKED_UP -> {
                 if (order.getAssignedRiderId() == null) {
@@ -226,31 +223,18 @@ public class OrderService {
         order.setUpdatedAt(now);
         orderRepository.save(order);
 
-        appendEvent(order.getId(), OrderEventType.STATUS_CHANGED, from.name(), target.name(), actor, "{}", now);
-        Long eta = computeOrderEta(order);
+        eventWriter.record(order.getId(), OrderEventType.STATUS_CHANGED, from.name(), target.name(), actor, java.util.Map.of(), now);
+        Long eta = etaResolver.resolveEta(order);
         UUID assignedRiderId = order.getAssignedRiderId();
         long version = order.getVersion();
         UUID finalOrderId = order.getId();
-        runAfterCommit(() -> {
+        SharedUtils.runAfterCommit(() -> {
             if ((target == OrderStatus.DELIVERED || target == OrderStatus.CANCELLED) && assignedRiderId != null) {
                 locationService.refreshActiveOrdersCache(assignedRiderId);
             }
             trackingPublisher.publishStatus(finalOrderId, target.name(), version, assignedRiderId, eta);
         });
         return OrderDtos.OrderResponse.from(order, eta);
-    }
-
-    private Long computeOrderEta(Order order) {
-        Double riderLat = null;
-        Double riderLng = null;
-        if (order.getAssignedRiderId() != null) {
-            Rider rider = riderRepository.findById(order.getAssignedRiderId()).orElse(null);
-            if (rider != null) {
-                riderLat = rider.getLastLat();
-                riderLng = rider.getLastLng();
-            }
-        }
-        return etaCalculator.computeEtaSeconds(order, riderLat, riderLng);
     }
 
     private void cancelActiveOffersAndReleaseRider(Order order, CurrentUser actor, Instant now) {
@@ -263,7 +247,10 @@ public class OrderService {
                 lockedOffer.setStatus(OfferStatus.CANCELLED);
                 lockedOffer.setRespondedAt(now);
                 dispatchOfferRepository.save(lockedOffer);
-                appendEvent(order.getId(), OrderEventType.OFFER_CANCELLED, order.getStatus().name(), OrderStatus.CANCELLED.name(), actor, "{}", now);
+                eventWriter.recordOfferEvent(
+                        order.getId(), OrderEventType.OFFER_CANCELLED, OrderStatus.CANCELLED,
+                        lockedOffer.getId(), lockedOffer.getRiderId(), null, actor, now
+                );
             }
         }
         if (order.getAssignedRiderId() != null) {
@@ -274,27 +261,6 @@ public class OrderService {
                 }
             });
         }
-    }
-
-    private void appendEvent(
-            UUID orderId,
-            OrderEventType type,
-            String fromStatus,
-            String toStatus,
-            CurrentUser actor,
-            String metadataJson,
-            Instant now
-    ) {
-        OrderEvent event = new OrderEvent();
-        event.setOrderId(orderId);
-        event.setEventType(type);
-        event.setFromStatus(fromStatus);
-        event.setToStatus(toStatus);
-        event.setActorId(actor == null ? null : actor.id());
-        event.setActorRole(actor == null ? null : actor.role().name());
-        event.setMetadata(metadataJson);
-        event.setCreatedAt(now);
-        orderEventRepository.save(event);
     }
 
     private static BigDecimal computeTotal(List<OrderDtos.OrderItem> items) {
@@ -319,25 +285,6 @@ public class OrderService {
             BigDecimal total
     ) {
         return restaurantId + "|" + dropLat + "|" + dropLng + "|" + total.toPlainString() + "|" + objectMapper.writeValueAsString(items);
-    }
-
-    private static void validateCoords(double lat, double lng) {
-        if (lat < -85.05112878 || lat > 85.05112878 || lng < -180.0 || lng > 180.0) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_COORDINATES", "Coordinates out of valid bounds");
-        }
-    }
-
-    private void runAfterCommit(Runnable action) {
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    action.run();
-                }
-            });
-        } else {
-            action.run();
-        }
     }
 
     private void publishDispatchNudge(UUID orderId) {

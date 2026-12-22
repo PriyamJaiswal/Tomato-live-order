@@ -59,12 +59,12 @@ public class SurgeService {
                 return objectMapper.readValue(cached, ZoneSurge.class).surge_factor();
             }
         } catch (Exception e) {
+            // Fall through to DB computation so a Redis blip degrades gracefully rather than dropping surge
             log.debug("Redis surge cache read failed for cell {}: {}", cell, e.getMessage());
-            return 1.0;
         }
 
         try {
-            ZoneSurge computed = computeCellFromDb(cell);
+            ZoneSurge computed = computeCellFromDb(lat, lng, cell);
             try {
                 redisTemplate.opsForValue().set(cacheKey, objectMapper.writeValueAsString(computed), CACHE_TTL);
             } catch (Exception e) {
@@ -78,68 +78,87 @@ public class SurgeService {
     }
 
     public List<ZoneSurge> summarizeActiveZones() {
-        Map<String, Integer> demandByCell = new HashMap<>();
-        jdbcTemplate.query(
-                "SELECT pickup_lat, pickup_lng FROM orders WHERE status = 'READY' AND assigned_rider_id IS NULL",
-                rs -> {
-                    String cell = cellFor(rs.getDouble("pickup_lat"), rs.getDouble("pickup_lng"));
-                    demandByCell.merge(cell, 1, Integer::sum);
-                }
-        );
-
-        Map<String, Integer> supplyByCell = new HashMap<>();
-        jdbcTemplate.query(
-                """
-                SELECT last_lat, last_lng FROM riders
-                WHERE is_online = TRUE AND active_order_count < capacity
-                  AND last_lat IS NOT NULL AND last_lng IS NOT NULL
-                """,
-                rs -> {
-                    String cell = cellFor(rs.getDouble("last_lat"), rs.getDouble("last_lng"));
-                    supplyByCell.merge(cell, 1, Integer::sum);
-                }
-        );
-
+        ZoneCounts counts = loadCounts(null);
         Set<String> allCells = new HashSet<>();
-        allCells.addAll(demandByCell.keySet());
-        allCells.addAll(supplyByCell.keySet());
+        allCells.addAll(counts.demandByCell().keySet());
+        allCells.addAll(counts.supplyByCell().keySet());
 
         Instant now = Instant.now();
         List<ZoneSurge> zones = new ArrayList<>();
         for (String cell : allCells) {
-            int demand = demandByCell.getOrDefault(cell, 0);
-            int supply = supplyByCell.getOrDefault(cell, 0);
+            int demand = counts.demandByCell().getOrDefault(cell, 0);
+            int supply = counts.supplyByCell().getOrDefault(cell, 0);
             zones.add(new ZoneSurge(cell, demand, supply, computeFactor(demand, supply), now));
         }
         zones.sort((a, b) -> Double.compare(b.surge_factor(), a.surge_factor()));
         return zones;
     }
 
-    private ZoneSurge computeCellFromDb(String targetCell) {
-        int[] demand = {0};
-        jdbcTemplate.query(
-                "SELECT pickup_lat, pickup_lng FROM orders WHERE status = 'READY' AND assigned_rider_id IS NULL",
-                rs -> {
-                    if (targetCell.equals(cellFor(rs.getDouble("pickup_lat"), rs.getDouble("pickup_lng")))) {
-                        demand[0]++;
-                    }
-                }
-        );
+    private ZoneSurge computeCellFromDb(double lat, double lng, String targetCell) {
+        ZoneCounts counts = loadCounts(new BoundingBox(
+                Math.round(lat / CELL_SIZE_DEG) * CELL_SIZE_DEG - (CELL_SIZE_DEG / 2.0),
+                Math.round(lat / CELL_SIZE_DEG) * CELL_SIZE_DEG + (CELL_SIZE_DEG / 2.0),
+                Math.round(lng / CELL_SIZE_DEG) * CELL_SIZE_DEG - (CELL_SIZE_DEG / 2.0),
+                Math.round(lng / CELL_SIZE_DEG) * CELL_SIZE_DEG + (CELL_SIZE_DEG / 2.0)
+        ));
+        int demand = counts.demandByCell().getOrDefault(targetCell, 0);
+        int supply = counts.supplyByCell().getOrDefault(targetCell, 0);
+        return new ZoneSurge(targetCell, demand, supply, computeFactor(demand, supply), Instant.now());
+    }
 
-        int[] supply = {0};
-        jdbcTemplate.query(
-                """
-                SELECT last_lat, last_lng FROM riders
-                WHERE is_online = TRUE AND active_order_count < capacity
-                  AND last_lat IS NOT NULL AND last_lng IS NOT NULL
-                """,
-                rs -> {
-                    if (targetCell.equals(cellFor(rs.getDouble("last_lat"), rs.getDouble("last_lng")))) {
-                        supply[0]++;
-                    }
-                }
-        );
+    private record BoundingBox(double minLat, double maxLat, double minLng, double maxLng) {}
+    private record ZoneCounts(Map<String, Integer> demandByCell, Map<String, Integer> supplyByCell) {}
 
-        return new ZoneSurge(targetCell, demand[0], supply[0], computeFactor(demand[0], supply[0]), Instant.now());
+    private ZoneCounts loadCounts(BoundingBox box) {
+        Map<String, Integer> demandByCell = new HashMap<>();
+        Map<String, Integer> supplyByCell = new HashMap<>();
+
+        if (box == null) {
+            jdbcTemplate.query(
+                    "SELECT pickup_lat, pickup_lng FROM orders WHERE status = 'READY' AND assigned_rider_id IS NULL",
+                    rs -> {
+                        String cell = cellFor(rs.getDouble("pickup_lat"), rs.getDouble("pickup_lng"));
+                        demandByCell.merge(cell, 1, Integer::sum);
+                    }
+            );
+            jdbcTemplate.query(
+                    """
+                    SELECT last_lat, last_lng FROM riders
+                    WHERE is_online = TRUE AND active_order_count < capacity
+                      AND last_lat IS NOT NULL AND last_lng IS NOT NULL
+                    """,
+                    rs -> {
+                        String cell = cellFor(rs.getDouble("last_lat"), rs.getDouble("last_lng"));
+                        supplyByCell.merge(cell, 1, Integer::sum);
+                    }
+            );
+        } else {
+            jdbcTemplate.query(
+                    """
+                    SELECT pickup_lat, pickup_lng FROM orders
+                    WHERE status = 'READY' AND assigned_rider_id IS NULL
+                      AND pickup_lat BETWEEN ? AND ? AND pickup_lng BETWEEN ? AND ?
+                    """,
+                    rs -> {
+                        String cell = cellFor(rs.getDouble("pickup_lat"), rs.getDouble("pickup_lng"));
+                        demandByCell.merge(cell, 1, Integer::sum);
+                    },
+                    box.minLat(), box.maxLat(), box.minLng(), box.maxLng()
+            );
+            jdbcTemplate.query(
+                    """
+                    SELECT last_lat, last_lng FROM riders
+                    WHERE is_online = TRUE AND active_order_count < capacity
+                      AND last_lat BETWEEN ? AND ? AND last_lng BETWEEN ? AND ?
+                    """,
+                    rs -> {
+                        String cell = cellFor(rs.getDouble("last_lat"), rs.getDouble("last_lng"));
+                        supplyByCell.merge(cell, 1, Integer::sum);
+                    },
+                    box.minLat(), box.maxLat(), box.minLng(), box.maxLng()
+            );
+        }
+
+        return new ZoneCounts(demandByCell, supplyByCell);
     }
 }

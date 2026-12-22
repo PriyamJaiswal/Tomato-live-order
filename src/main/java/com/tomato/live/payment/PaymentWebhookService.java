@@ -1,18 +1,17 @@
 package com.tomato.live.payment;
 
 import com.tomato.live.common.ApiException;
+import com.tomato.live.common.ErrorResponse;
 import com.tomato.live.config.TomatoProperties;
 import com.tomato.live.domain.Order;
-import com.tomato.live.domain.OrderEvent;
-import com.tomato.live.domain.OrderEventRepository;
 import com.tomato.live.domain.OrderEventType;
+import com.tomato.live.domain.OrderEventWriter;
 import com.tomato.live.domain.OrderRepository;
 import com.tomato.live.domain.OrderStatus;
-import com.tomato.live.domain.PaymentEvent;
 import com.tomato.live.domain.PaymentEventOutcome;
-import com.tomato.live.domain.PaymentEventRepository;
 import com.tomato.live.domain.PaymentStatus;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
@@ -28,24 +27,24 @@ import java.util.UUID;
 public class PaymentWebhookService {
     private final TomatoProperties properties;
     private final WebhookSignatureVerifier signatureVerifier;
-    private final PaymentEventRepository paymentEventRepository;
+    private final JdbcTemplate jdbcTemplate;
     private final OrderRepository orderRepository;
-    private final OrderEventRepository orderEventRepository;
+    private final OrderEventWriter eventWriter;
     private final ObjectMapper objectMapper;
 
     public PaymentWebhookService(
             TomatoProperties properties,
             WebhookSignatureVerifier signatureVerifier,
-            PaymentEventRepository paymentEventRepository,
+            JdbcTemplate jdbcTemplate,
             OrderRepository orderRepository,
-            OrderEventRepository orderEventRepository,
+            OrderEventWriter eventWriter,
             ObjectMapper objectMapper
     ) {
         this.properties = properties;
         this.signatureVerifier = signatureVerifier;
-        this.paymentEventRepository = paymentEventRepository;
+        this.jdbcTemplate = jdbcTemplate;
         this.orderRepository = orderRepository;
-        this.orderEventRepository = orderEventRepository;
+        this.eventWriter = eventWriter;
         this.objectMapper = objectMapper;
     }
 
@@ -79,11 +78,6 @@ public class PaymentWebhookService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_WEBHOOK", "Webhook requires id and type");
         }
 
-        // Idempotent replay check
-        if (paymentEventRepository.existsById(eventId)) {
-            return new WebhookResult(200, Map.of("status", "already_processed"));
-        }
-
         JsonNode data = root.path("data");
         String orderIdText = data.path("order_id").asString(null);
         UUID orderId = null;
@@ -95,8 +89,12 @@ public class PaymentWebhookService {
             }
         }
 
+        // Atomic insert-first dedup to prevent PK race under concurrent duplicate webhook deliveries
+        if (!tryClaimEvent(eventId, eventType, orderId, PaymentEventOutcome.IGNORED, payloadText)) {
+            return new WebhookResult(200, Map.of("status", "already_processed"));
+        }
+
         if (!"payment.succeeded".equals(eventType) || orderId == null) {
-            savePaymentEvent(eventId, eventType, orderId, PaymentEventOutcome.IGNORED, payloadText, now);
             return new WebhookResult(200, Map.of("status", "ignored"));
         }
 
@@ -104,34 +102,42 @@ public class PaymentWebhookService {
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ORDER_NOT_FOUND", "Order not found"));
 
         if (!data.has("amount") || data.get("amount").isNull()) {
-            savePaymentEvent(eventId, eventType, orderId, PaymentEventOutcome.REJECTED_AMOUNT_MISMATCH, payloadText, now);
-            return new WebhookResult(400, Map.of(
-                    "error", Map.of(
-                            "code", "AMOUNT_MISMATCH",
-                            "message", "Webhook amount is missing",
-                            "details", Map.of("expected", order.getTotal().toPlainString())
-                    )
+            updateEventOutcome(eventId, PaymentEventOutcome.REJECTED_AMOUNT_MISMATCH);
+            return new WebhookResult(400, ErrorResponse.of(
+                    "AMOUNT_MISMATCH",
+                    "Webhook amount is missing",
+                    Map.of("expected", order.getTotal().toPlainString())
             ));
         }
 
-        BigDecimal webhookAmount = new BigDecimal(data.get("amount").asString());
+        BigDecimal webhookAmount;
+        try {
+            webhookAmount = new BigDecimal(data.get("amount").asString());
+        } catch (NumberFormatException e) {
+            updateEventOutcome(eventId, PaymentEventOutcome.REJECTED_AMOUNT_MISMATCH);
+            return new WebhookResult(400, ErrorResponse.of(
+                    "AMOUNT_MISMATCH",
+                    "Webhook amount is not a valid decimal",
+                    Map.of("expected", order.getTotal().toPlainString())
+            ));
+        }
+
         if (webhookAmount.compareTo(order.getTotal()) != 0) {
-            savePaymentEvent(eventId, eventType, orderId, PaymentEventOutcome.REJECTED_AMOUNT_MISMATCH, payloadText, now);
-            return new WebhookResult(400, Map.of(
-                    "error", Map.of(
-                            "code", "AMOUNT_MISMATCH",
-                            "message", "Payment amount does not match order total",
-                            "details", Map.of(
-                                    "expected", order.getTotal().toPlainString(),
-                                    "received", webhookAmount.toPlainString()
-                            )
+            updateEventOutcome(eventId, PaymentEventOutcome.REJECTED_AMOUNT_MISMATCH);
+            return new WebhookResult(400, ErrorResponse.of(
+                    "AMOUNT_MISMATCH",
+                    "Payment amount does not match order total",
+                    Map.of(
+                            "expected", order.getTotal().toPlainString(),
+                            "received", webhookAmount.toPlainString()
                     )
             ));
         }
 
         if (order.getStatus() == OrderStatus.CANCELLED) {
-            savePaymentEvent(eventId, eventType, orderId, PaymentEventOutcome.PAYMENT_AFTER_CANCEL, payloadText, now);
-            appendOrderEvent(order, OrderEventType.PAYMENT_AFTER_CANCEL, now);
+            updateEventOutcome(eventId, PaymentEventOutcome.PAYMENT_AFTER_CANCEL);
+            eventWriter.record(order.getId(), OrderEventType.PAYMENT_AFTER_CANCEL,
+                    order.getStatus().name(), order.getStatus().name(), null, Map.of("event_id", eventId), now);
             return new WebhookResult(200, Map.of("status", "payment_after_cancel"));
         }
 
@@ -140,37 +146,28 @@ public class PaymentWebhookService {
         order.setUpdatedAt(now);
         orderRepository.save(order);
 
-        savePaymentEvent(eventId, eventType, orderId, PaymentEventOutcome.PROCESSED, payloadText, now);
-        appendOrderEvent(order, OrderEventType.PAYMENT_SUCCEEDED, now);
+        updateEventOutcome(eventId, PaymentEventOutcome.PROCESSED);
+        eventWriter.record(order.getId(), OrderEventType.PAYMENT_SUCCEEDED,
+                order.getStatus().name(), order.getStatus().name(), null, Map.of("event_id", eventId), now);
         return new WebhookResult(200, Map.of("status", "processed"));
     }
 
-    private void savePaymentEvent(
-            String eventId,
-            String eventType,
-            UUID orderId,
-            PaymentEventOutcome outcome,
-            String payloadJson,
-            Instant now
-    ) {
-        PaymentEvent event = new PaymentEvent();
-        event.setEventId(eventId);
-        event.setEventType(eventType);
-        event.setOrderId(orderId);
-        event.setOutcome(outcome);
-        event.setPayload(payloadJson);
-        event.setProcessedAt(now);
-        paymentEventRepository.save(event);
+    private boolean tryClaimEvent(String eventId, String eventType, UUID orderId, PaymentEventOutcome initialOutcome, String payloadJson) {
+        int inserted = jdbcTemplate.update(
+                """
+                INSERT INTO payment_events (event_id, event_type, order_id, outcome, payload, processed_at)
+                VALUES (?, ?, ?, ?, ?::jsonb, clock_timestamp())
+                ON CONFLICT (event_id) DO NOTHING
+                """,
+                eventId, eventType, orderId, initialOutcome.name(), payloadJson
+        );
+        return inserted == 1;
     }
 
-    private void appendOrderEvent(Order order, OrderEventType type, Instant now) {
-        OrderEvent event = new OrderEvent();
-        event.setOrderId(order.getId());
-        event.setEventType(type);
-        event.setFromStatus(order.getStatus().name());
-        event.setToStatus(order.getStatus().name());
-        event.setMetadata("{}");
-        event.setCreatedAt(now);
-        orderEventRepository.save(event);
+    private void updateEventOutcome(String eventId, PaymentEventOutcome outcome) {
+        jdbcTemplate.update(
+                "UPDATE payment_events SET outcome = ? WHERE event_id = ?",
+                outcome.name(), eventId
+        );
     }
 }

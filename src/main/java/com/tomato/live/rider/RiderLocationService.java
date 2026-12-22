@@ -2,6 +2,7 @@ package com.tomato.live.rider;
 
 import com.tomato.live.auth.CurrentUser;
 import com.tomato.live.common.ApiException;
+import com.tomato.live.common.SharedUtils;
 import com.tomato.live.config.TomatoProperties;
 import com.tomato.live.domain.Order;
 import com.tomato.live.domain.OrderRepository;
@@ -9,7 +10,7 @@ import com.tomato.live.domain.OrderStatus;
 import com.tomato.live.domain.Rider;
 import com.tomato.live.domain.RiderRepository;
 import com.tomato.live.domain.Role;
-import com.tomato.live.tracking.EtaCalculator;
+import com.tomato.live.tracking.EtaResolver;
 import com.tomato.live.tracking.TrackingEventPublisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,7 +70,7 @@ public class RiderLocationService {
     private final RiderRepository riderRepository;
     private final OrderRepository orderRepository;
     private final JdbcTemplate jdbcTemplate;
-    private final EtaCalculator etaCalculator;
+    private final EtaResolver etaResolver;
     private final TrackingEventPublisher trackingPublisher;
 
     public RiderLocationService(
@@ -78,7 +79,7 @@ public class RiderLocationService {
             RiderRepository riderRepository,
             OrderRepository orderRepository,
             JdbcTemplate jdbcTemplate,
-            EtaCalculator etaCalculator,
+            EtaResolver etaResolver,
             TrackingEventPublisher trackingPublisher
     ) {
         this.properties = properties;
@@ -86,7 +87,7 @@ public class RiderLocationService {
         this.riderRepository = riderRepository;
         this.orderRepository = orderRepository;
         this.jdbcTemplate = jdbcTemplate;
-        this.etaCalculator = etaCalculator;
+        this.etaResolver = etaResolver;
         this.trackingPublisher = trackingPublisher;
     }
 
@@ -97,9 +98,7 @@ public class RiderLocationService {
         if (!actor.isAdmin() && (actor.role() != Role.RIDER || !actor.id().equals(riderId))) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "Not authorized to update location for this rider");
         }
-        if (req.lat() < -85.05112878 || req.lat() > 85.05112878 || req.lng() < -180.0 || req.lng() > 180.0) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_COORDINATES", "Coordinates out of valid bounds");
-        }
+        SharedUtils.validateCoords(req.lat(), req.lng());
 
         Instant now = Instant.now();
         long nowMs = now.toEpochMilli();
@@ -204,7 +203,7 @@ public class RiderLocationService {
                     redisTemplate.opsForSet().remove(key, orderIdText);
                     continue;
                 }
-                Long eta = etaCalculator.computeEtaSeconds(order, lat, lng);
+                Long eta = etaResolver.resolveEtaWithCoords(order, lat, lng);
                 trackingPublisher.publishLocation(orderId, lat, lng, eta, order.getVersion());
             } catch (Exception e) {
                 log.debug("Failed to publish live location for order {}", orderIdText, e);
@@ -231,22 +230,30 @@ public class RiderLocationService {
         }
 
         int thresholdSec = properties.location().offlineThresholdSeconds();
+        List<UUID> staleIds = new java.util.ArrayList<>(staleRaw.size());
         for (Object item : staleRaw) {
             try {
-                UUID riderId = UUID.fromString(item.toString());
-                jdbcTemplate.update(
-                        """
-                        UPDATE riders
-                        SET is_online = FALSE
-                        WHERE id = ?
-                          AND is_online = TRUE
-                          AND (last_ping_at IS NULL OR last_ping_at < clock_timestamp() - (? || ' seconds')::interval)
-                        """,
-                        riderId, thresholdSec
-                );
-            } catch (Exception e) {
-                log.warn("Failed to mark rider {} offline in Postgres", item, e);
+                staleIds.add(UUID.fromString(item.toString()));
+            } catch (IllegalArgumentException e) {
+                log.warn("Ignoring invalid rider ID in offline sweep: {}", item);
             }
+        }
+        if (staleIds.isEmpty()) {
+            return;
+        }
+        try {
+            jdbcTemplate.update(
+                    """
+                    UPDATE riders
+                    SET is_online = FALSE
+                    WHERE id = ANY(?)
+                      AND is_online = TRUE
+                      AND (last_ping_at IS NULL OR last_ping_at < clock_timestamp() - (? || ' seconds')::interval)
+                    """,
+                    staleIds.toArray(UUID[]::new), thresholdSec
+            );
+        } catch (Exception e) {
+            log.warn("Failed batched offline update in Postgres for {} riders", staleIds.size(), e);
         }
     }
 

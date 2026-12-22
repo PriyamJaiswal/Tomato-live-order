@@ -77,7 +77,7 @@ All endpoints return JSON (except SSE `GET /api/orders/:id/track`). OpenAPI UI i
 - **Content-Type:** `text/event-stream` (`X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`).
 - **Keep-alive:** `: keep-alive\n\n` every 15 seconds.
 - **Events:**
-  - `snapshot` — sent immediately after subscribe (includes `order_id`, `status`, `version`, `rider_location`, `eta_seconds`)
+  - `snapshot` — sent immediately after subscribe (includes `order_id`, `status`, `version`, `assigned_rider_id`, `lat`, `lng`, `eta_seconds`)
   - `status` — emitted on status/assignment change (`version` strictly increasing)
   - `location` — emitted on rider ping (`lat`, `lng`, `eta_seconds`, `updated_at`)
 
