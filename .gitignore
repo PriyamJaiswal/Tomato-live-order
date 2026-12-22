@@ -31,3 +31,30 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### Environment & Secrets ###
+.env
+.env.*
+!.env.example
+application-local.yaml
+application-local.yml
+application-local.properties
+*.pem
+*.key
+
+### Logs & Crash Dumps ###
+logs/
+*.log
+hs_err_pid*
+replay_pid*
+*.pid
+
+### OS ###
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+
+### Local Scratch ###
+.scratch/
