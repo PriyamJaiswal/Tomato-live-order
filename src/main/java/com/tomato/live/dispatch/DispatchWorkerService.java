@@ -198,10 +198,15 @@ public class DispatchWorkerService {
     }
 
     private UUID pickBest(List<Candidate> candidates, Set<UUID> excluded) {
+        boolean surgeMode = properties.flags().surgeDispatchEnabled();
         return candidates.stream()
                 .filter(c -> !excluded.contains(c.riderId()))
-                .min(Comparator.comparingDouble(Candidate::distanceKm)
-                        .thenComparingInt(Candidate::activeOrderCount))
+                .min(surgeMode
+                        // Surge-aware dispatch weights load more heavily to spread burst orders evenly
+                        ? Comparator.comparingDouble((Candidate c) -> c.distanceKm() + (c.activeOrderCount() * 1.5))
+                                .thenComparingInt(Candidate::activeOrderCount)
+                        : Comparator.comparingDouble(Candidate::distanceKm)
+                                .thenComparingInt(Candidate::activeOrderCount))
                 .map(Candidate::riderId)
                 .orElse(null);
     }
