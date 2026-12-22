@@ -14,8 +14,12 @@ import com.tomato.live.domain.OrderStatus;
 import com.tomato.live.domain.PaymentStatus;
 import com.tomato.live.domain.Restaurant;
 import com.tomato.live.domain.RestaurantRepository;
+import com.tomato.live.domain.Rider;
 import com.tomato.live.domain.RiderRepository;
 import com.tomato.live.domain.Role;
+import com.tomato.live.rider.RiderLocationService;
+import com.tomato.live.tracking.EtaCalculator;
+import com.tomato.live.tracking.TrackingEventPublisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -46,6 +50,9 @@ public class OrderService {
     private final IdempotencyService idempotencyService;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final EtaCalculator etaCalculator;
+    private final TrackingEventPublisher trackingPublisher;
+    private final RiderLocationService locationService;
 
     public OrderService(
             OrderRepository orderRepository,
@@ -55,7 +62,10 @@ public class OrderService {
             RiderRepository riderRepository,
             IdempotencyService idempotencyService,
             StringRedisTemplate redisTemplate,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            EtaCalculator etaCalculator,
+            TrackingEventPublisher trackingPublisher,
+            RiderLocationService locationService
     ) {
         this.orderRepository = orderRepository;
         this.orderEventRepository = orderEventRepository;
@@ -65,6 +75,9 @@ public class OrderService {
         this.idempotencyService = idempotencyService;
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
+        this.etaCalculator = etaCalculator;
+        this.trackingPublisher = trackingPublisher;
+        this.locationService = locationService;
     }
 
     public record CreateOrderResult(int statusCode, String rawJson) {}
@@ -141,7 +154,7 @@ public class OrderService {
         Order order = orderRepository.findById(orderId)
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ORDER_NOT_FOUND", "Order not found"));
         OrderStateMachine.checkReadAccess(order, actor);
-        return OrderDtos.OrderResponse.from(order, null);
+        return OrderDtos.OrderResponse.from(order, computeOrderEta(order));
     }
 
     @Transactional
@@ -214,7 +227,30 @@ public class OrderService {
         orderRepository.save(order);
 
         appendEvent(order.getId(), OrderEventType.STATUS_CHANGED, from.name(), target.name(), actor, "{}", now);
-        return OrderDtos.OrderResponse.from(order, null);
+        Long eta = computeOrderEta(order);
+        UUID assignedRiderId = order.getAssignedRiderId();
+        long version = order.getVersion();
+        UUID finalOrderId = order.getId();
+        runAfterCommit(() -> {
+            if ((target == OrderStatus.DELIVERED || target == OrderStatus.CANCELLED) && assignedRiderId != null) {
+                locationService.refreshActiveOrdersCache(assignedRiderId);
+            }
+            trackingPublisher.publishStatus(finalOrderId, target.name(), version, assignedRiderId, eta);
+        });
+        return OrderDtos.OrderResponse.from(order, eta);
+    }
+
+    private Long computeOrderEta(Order order) {
+        Double riderLat = null;
+        Double riderLng = null;
+        if (order.getAssignedRiderId() != null) {
+            Rider rider = riderRepository.findById(order.getAssignedRiderId()).orElse(null);
+            if (rider != null) {
+                riderLat = rider.getLastLat();
+                riderLng = rider.getLastLng();
+            }
+        }
+        return etaCalculator.computeEtaSeconds(order, riderLat, riderLng);
     }
 
     private void cancelActiveOffersAndReleaseRider(Order order, CurrentUser actor, Instant now) {
