@@ -124,7 +124,8 @@ public class DispatchWorkerService {
         }
 
         Set<UUID> cooledDownRiders = findRecentlyExpiredRiders(orderId, properties.dispatch().cooldownSeconds());
-        SelectionResult selection = selectCandidateRider(order, cooledDownRiders);
+        Set<UUID> busyOfferRiders = findRidersWithPendingOffers();
+        SelectionResult selection = selectCandidateRider(order, cooledDownRiders, busyOfferRiders);
 
         if (selection == null) {
             // Back off slightly so we don't spin on an order with zero nearby riders
@@ -178,26 +179,36 @@ public class DispatchWorkerService {
     private record Candidate(UUID riderId, double distanceKm, int activeOrderCount, int capacity, double lat, double lng) {}
     private record SelectionResult(UUID riderId, UUID batchedWithOrderId) {}
 
-    private SelectionResult selectCandidateRider(Order order, Set<UUID> cooledDownRiders) {
+    private SelectionResult selectCandidateRider(Order order, Set<UUID> cooledDownRiders, Set<UUID> busyOfferRiders) {
         boolean surgeMode = properties.flags().surgeDispatchEnabled();
         boolean batchingMode = properties.flags().batchingEnabled();
         double surgeFactor = surgeMode ? surgeService.getSurgeFactor(order.getPickupLat(), order.getPickupLng()) : 1.0;
 
-        // Try Redis GEO expanding rings: 3 -> 7 -> 15 km
+        Set<UUID> preferredExcluded = new HashSet<>(cooledDownRiders);
+        preferredExcluded.addAll(busyOfferRiders);
+
+        // 1. Prefer online riders with no unexpired PENDING offer (expanding 3 -> 7 -> 15 km rings)
         for (double radiusKm : SEARCH_RINGS_KM) {
             List<Candidate> geoCandidates = queryRedisGeoCandidates(order.getPickupLat(), order.getPickupLng(), radiusKm);
-            SelectionResult pick = pickBest(order, geoCandidates, cooledDownRiders, radiusKm, surgeMode, surgeFactor, batchingMode);
+            SelectionResult pick = pickBest(order, geoCandidates, preferredExcluded, radiusKm, surgeMode, surgeFactor, batchingMode);
             if (pick != null) {
                 return pick;
             }
         }
         // Fallback to PostgreSQL Haversine query when Redis GEO is empty or unavailable
         List<Candidate> dbCandidates = queryPostgresFallbackCandidates(order.getPickupLat(), order.getPickupLng(), 15.0);
-        SelectionResult pick = pickBest(order, dbCandidates, cooledDownRiders, 15.0, surgeMode, surgeFactor, batchingMode);
+        SelectionResult pick = pickBest(order, dbCandidates, preferredExcluded, 15.0, surgeMode, surgeFactor, batchingMode);
         if (pick != null) {
             return pick;
         }
-        // Final fallback: allow cooled-down riders if no other eligible rider is in range
+        // 2. Fallback: allow riders who already hold another pending offer (still honoring cooldown)
+        if (!busyOfferRiders.isEmpty()) {
+            pick = pickBest(order, dbCandidates, cooledDownRiders, 15.0, surgeMode, surgeFactor, batchingMode);
+            if (pick != null) {
+                return pick;
+            }
+        }
+        // 3. Final fallback: allow cooled-down riders if no other eligible rider is in range
         if (!cooledDownRiders.isEmpty()) {
             return pickBest(order, dbCandidates, Set.of(), 15.0, surgeMode, surgeFactor, batchingMode);
         }
@@ -355,6 +366,19 @@ public class DispatchWorkerService {
                 }
         );
         return rows.stream().filter(c -> c.distanceKm() <= maxKm).toList();
+    }
+
+    private Set<UUID> findRidersWithPendingOffers() {
+        List<UUID> rows = jdbcTemplate.query(
+                """
+                SELECT DISTINCT rider_id
+                FROM dispatch_offers
+                WHERE status = 'PENDING'
+                  AND expires_at > clock_timestamp()
+                """,
+                (rs, rowNum) -> UUID.fromString(rs.getString("rider_id"))
+        );
+        return new HashSet<>(rows);
     }
 
     private Set<UUID> findRecentlyExpiredRiders(UUID orderId, int cooldownSeconds) {
