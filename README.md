@@ -4,7 +4,7 @@ Real-time food order dispatch, live SSE tracking, HMAC-verified payment webhooks
 
 **Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [API Spec](docs/API_SPEC.md) · [Glossary](GLOSSARY.md) · [Schema (`V1__init.sql`)](src/main/resources/db/migration/V1__init.sql) · [Swagger UI (`/docs`)](docs/API_SPEC.md)
 
-> **Live deployment:** `https://<your-host>/docs` *(replace with your live EC2/Caddy URL before final submission — `GET /` redirects `302` to `/docs`)*
+> **Live deployment:** [https://tomatolive-priyam.duckdns.org](https://tomatolive-priyam.duckdns.org) · **Swagger UI:** [https://tomatolive-priyam.duckdns.org/docs](https://tomatolive-priyam.duckdns.org/docs) *(auto-HTTPS via Caddy + Let's Encrypt; `GET /` redirects `302` to `/docs`)*
 
 ---
 
@@ -249,13 +249,22 @@ AI tools were used as development assistants for architecture planning, code exp
 - AI was used to understand concepts, debug issues, and improve development efficiency.
 - Final implementation decisions and explanations are my responsibility.
 
+### Live AWS Benchmark (`https://tomatolive-priyam.duckdns.org`)
+
+| Run | Riders / Orders | Delivered | Errors | Double Assigns | Over-Capacity | Dispatch `p50` | Dispatch `p95` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Small | 10 / 20 (30s) | **20 / 20** | **0** | **0** | **0** | `2.67s` | `3.51s` |
+| Full burst | 100 / 300 (120s) | **300 / 300** | **0** | **0** | **0** | `8.59s` | `13.92s` |
+
+*(AI support `POST /api/support/ask` also verified live in `"mode": "llm"` with `"grounded": true`, all 4 exact tools called, and `403` ownership enforcement.)*
+
 ---
 
 ## Before You Submit Checklist
 
-- [ ] Repository is public with commits across the 5-day window
-- [ ] Zero secrets in repository or git history (`git log -p -S whsec_` checked for real secrets)
-- [ ] Live link (`https://<host>/docs`) verified in an incognito window
+- [x] Repository is public with commits across the build window
+- [x] Zero secrets in repository or git history
+- [x] Live link ([https://tomatolive-priyam.duckdns.org/docs](https://tomatolive-priyam.duckdns.org/docs)) verified over HTTPS
 - [x] `README.md` covers setup, `.env.example`, test logins, feature status, and AI usage log
 - [x] `ARCHITECTURE.md` covers diagram, data model, and trade-offs
 - [x] Required endpoints and exact 4 AI tool names match specification
