@@ -130,10 +130,10 @@ AI tools were used as development assistants for architecture planning, code exp
 
 ```bash
 # Preferred: Authorization header
-curl -N -H "Authorization: Bearer <JWT>" "http://localhost/api/orders/<ORDER_ID>/track"
+curl -N -H "Authorization: Bearer <JWT>" "https://tomatolive-priyam.duckdns.org/api/orders/<ORDER_ID>/track"
 
 # Browser EventSource fallback: query token
-curl -N "http://localhost/api/orders/<ORDER_ID>/track?token=<JWT>"
+curl -N "https://tomatolive-priyam.duckdns.org/api/orders/<ORDER_ID>/track?token=<JWT>"
 ```
 
 Caddy sets `flush_interval -1` (no response buffering) and strips query strings from access logs so `?token=` JWTs are never logged.
@@ -218,7 +218,7 @@ curl -s -X POST http://localhost/api/eval/actors \
 Requires `ENABLE_EVAL_HOOKS=true` and `PAYMENT_WEBHOOK_SECRET` matching the running server:
 ```bash
 PAYMENT_WEBHOOK_SECRET="<secret>" python3 scripts/simulator.py \
-  --base-url https://<host> \
+  --base-url https://tomatolive-priyam.duckdns.org \
   --riders 100 \
   --orders 300 \
   --duration 120
